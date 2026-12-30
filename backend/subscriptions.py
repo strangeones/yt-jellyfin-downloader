@@ -111,6 +111,7 @@ class SubscriptionManager:
         subscription_type: Optional[str] = None,
         playlist_id: Optional[str] = None,
         playlist_folder: Optional[str] = None,
+        schedule_day: Optional[str] = None,
     ) -> Dict[str, Any]:
         async with self._lock:
             subs = self._load_sync()
@@ -127,7 +128,10 @@ class SubscriptionManager:
                 "playlist" if (detected_playlist_id or is_youtube_playlist_url(url)) else "channel"
             )
             default_interval = 15 if detected_platform == "tiktok" else 60
-            chosen_interval = interval_seconds if interval_seconds is not None else default_interval
+            chosen_interval = int(interval_seconds if interval_seconds is not None else default_interval)
+            normalized_day = normalize_schedule_day(schedule_day)
+            if chosen_interval < 604800:
+                normalized_day = None
 
             default_title = (
                 "TikTok Creator"
@@ -145,7 +149,8 @@ class SubscriptionManager:
                 "channel_id": channel_id or "",
                 "playlist_id": detected_playlist_id or "",
                 "playlist_folder": playlist_folder or "",
-                "interval_seconds": int(chosen_interval),
+                "interval_seconds": chosen_interval,
+                "schedule_day": normalized_day or "",
                 "enabled": True,
                 "last_checked": None,
                 "seen_ids": []
@@ -163,6 +168,7 @@ class SubscriptionManager:
         avatar_url: Optional[str] = None,
         channel_id: Optional[str] = None,
         playlist_folder: Optional[str] = None,
+        schedule_day: Optional[str] = None,
         last_checked: Optional[str] = None,
         seen_ids: Optional[List[str]] = None
     ) -> Optional[Dict[str, Any]]:
@@ -175,6 +181,8 @@ class SubscriptionManager:
                         s["enabled"] = enabled
                     if interval_seconds is not None:
                         s["interval_seconds"] = int(interval_seconds)
+                        if int(interval_seconds) < 604800 and schedule_day is None:
+                            s["schedule_day"] = ""
                     if title is not None:
                         s["title"] = title
                     if avatar_url is not None:
@@ -183,6 +191,9 @@ class SubscriptionManager:
                         s["channel_id"] = channel_id
                     if playlist_folder is not None:
                         s["playlist_folder"] = playlist_folder
+                    if schedule_day is not None:
+                        normalized_day = normalize_schedule_day(schedule_day)
+                        s["schedule_day"] = normalized_day or ""
                     if last_checked is not None:
                         s["last_checked"] = last_checked
                     if seen_ids is not None:
@@ -225,6 +236,62 @@ class SubscriptionManager:
 
 # Singleton subscription manager instance
 subscription_manager = SubscriptionManager()
+
+
+VALID_WEEKDAYS = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+WEEKDAY_TO_INDEX = {name: idx for idx, name in enumerate(VALID_WEEKDAYS)}
+
+
+def normalize_schedule_day(day: Optional[str]) -> Optional[str]:
+    if day is None:
+        return None
+    cleaned = str(day).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in WEEKDAY_TO_INDEX:
+        return cleaned
+    raise ValueError(f"Invalid day of week: '{day}'. Must be one of: {', '.join(VALID_WEEKDAYS)}.")
+
+
+def should_check_subscription(sub: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    if not sub.get("enabled", True):
+        return False
+    now = now or datetime.utcnow()
+    interval = int(sub.get("interval_seconds", 60))
+    last_checked = sub.get("last_checked")
+
+    try:
+        schedule_day = normalize_schedule_day(sub.get("schedule_day"))
+    except ValueError:
+        schedule_day = None
+
+    if interval >= 604800 and schedule_day:
+        target_weekday = WEEKDAY_TO_INDEX[schedule_day]
+        if now.weekday() != target_weekday:
+            return False
+        if not last_checked:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(last_checked)
+            return last_dt.date() < now.date()
+        except Exception:
+            return True
+
+    if not last_checked:
+        return True
+    try:
+        last_dt = datetime.fromisoformat(last_checked)
+        return (now.timestamp() - last_dt.timestamp()) >= interval
+    except Exception:
+        return True
 
 
 def detect_platform(url: str) -> str:

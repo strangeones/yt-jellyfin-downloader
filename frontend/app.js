@@ -1704,7 +1704,20 @@ document.addEventListener('DOMContentLoaded', () => {
     const subscribeForm = document.getElementById('subscribe-form');
     const subscribeInput = document.getElementById('subscribe-input');
     const subscribeInterval = document.getElementById('subscribe-interval');
+    const subscribeDayWrapper = document.getElementById('subscribe-day-wrapper');
+    const subscribeDay = document.getElementById('subscribe-day');
     const subscribeSubmitBtn = document.getElementById('subscribe-submit-btn');
+
+    if (subscribeInterval && subscribeDayWrapper) {
+        subscribeInterval.addEventListener('change', () => {
+            if (subscribeInterval.value === '604800') {
+                subscribeDayWrapper.classList.remove('hidden');
+            } else {
+                subscribeDayWrapper.classList.add('hidden');
+                if (subscribeDay) subscribeDay.value = '';
+            }
+        });
+    }
     const subscribeMessage = document.getElementById('subscribe-message');
     const subscriptionsList = document.getElementById('subscriptions-list');
     const subscriptionsCount = document.getElementById('subscriptions-count');
@@ -1785,9 +1798,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 : '';
             const statusLabel = sub.enabled ? 'Active' : 'Paused';
             const statusClass = sub.enabled ? 'active' : 'paused';
-            const intervalLabel = sub.interval_seconds >= 60
-                ? `${Math.floor(sub.interval_seconds / 60)}m`
-                : `${sub.interval_seconds}s`;
+            let intervalLabel = '';
+            if (sub.interval_seconds >= 604800 && sub.schedule_day) {
+                const capDay = sub.schedule_day.charAt(0).toUpperCase() + sub.schedule_day.slice(1);
+                intervalLabel = `Weekly (${escapeHtml(capDay)})`;
+            } else if (sub.interval_seconds >= 604800) {
+                intervalLabel = `Every ${Math.floor(sub.interval_seconds / 604800)}w`;
+            } else if (sub.interval_seconds >= 86400) {
+                intervalLabel = `Every ${Math.floor(sub.interval_seconds / 86400)}d`;
+            } else if (sub.interval_seconds >= 3600) {
+                intervalLabel = `Every ${Math.floor(sub.interval_seconds / 3600)}h`;
+            } else if (sub.interval_seconds >= 60) {
+                intervalLabel = `Every ${Math.floor(sub.interval_seconds / 60)}m`;
+            } else {
+                intervalLabel = `Every ${sub.interval_seconds}s`;
+            }
 
             const avatarHtml = sub.avatar_url
                 ? `<img class="sub-avatar" src="${escapeHtml(sub.avatar_url)}" alt="${escapeHtml(sub.title)}" onerror="this.outerHTML='<div class=\\'sub-avatar-fallback\\'>${escapeHtml((sub.title || 'C')[0])}</div>'">`
@@ -1806,7 +1831,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             <span class="status-badge ${statusClass}">${statusLabel}</span>
                         </div>
                         <div class="sub-meta">
-                            <span>Every ${intervalLabel}</span>
+                            <span>${intervalLabel.startsWith('Weekly') ? intervalLabel : `Every ${intervalLabel.replace(/^Every\s+/, '')}`}</span>
                             <span>•</span>
                             <span>Checked: <strong class="last-checked-label">${formatTimeAgo(sub.last_checked)}</strong></span>
                             <span>•</span>
@@ -1949,6 +1974,9 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 const payload = { url: urlVal };
                 if (intervalVal) payload.interval_seconds = intervalVal;
+                if (intervalVal === 604800 && subscribeDay && subscribeDay.value) {
+                    payload.schedule_day = subscribeDay.value;
+                }
 
                 const res = await fetch('/api/subscriptions', {
                     method: 'POST',

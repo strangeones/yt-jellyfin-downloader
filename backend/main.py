@@ -114,11 +114,13 @@ class ChannelQueryRequest(BaseModel):
 class SubscriptionCreateRequest(BaseModel):
     url: str
     interval_seconds: Optional[int] = None
+    schedule_day: Optional[str] = None
 
 class SubscriptionUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
     interval_seconds: Optional[int] = None
     title: Optional[str] = None
+    schedule_day: Optional[str] = None
 
 queue = asyncio.Queue()
 current_task = None
@@ -2206,22 +2208,7 @@ async def auto_monitor_loop():
             now_ts = datetime.utcnow().timestamp()
 
             for sub in subs:
-                if not sub.get("enabled", True):
-                    continue
-                interval = int(sub.get("interval_seconds", 60))
-                last_checked = sub.get("last_checked")
-                should_check = False
-                if not last_checked:
-                    should_check = True
-                else:
-                    try:
-                        last_ts = datetime.fromisoformat(last_checked).timestamp()
-                        if (now_ts - last_ts) >= interval:
-                            should_check = True
-                    except Exception:
-                        should_check = True
-
-                if should_check:
+                if subscriptions.should_check_subscription(sub):
                     try:
                         await check_and_enqueue_subscription(sub)
                     except Exception as e:
@@ -2244,6 +2231,11 @@ async def create_subscription(req: SubscriptionCreateRequest):
     if not raw_url:
         raise HTTPException(status_code=400, detail="Creator or channel URL is required.")
 
+    try:
+        normalized_day = subscriptions.normalize_schedule_day(req.schedule_day)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
     meta = await subscriptions.extract_channel_metadata(raw_url)
     playlist_folder = ""
     if meta.get("subscription_type") == "playlist" and meta.get("platform") == "youtube":
@@ -2259,6 +2251,7 @@ async def create_subscription(req: SubscriptionCreateRequest):
         subscription_type=meta.get("subscription_type"),
         playlist_id=meta.get("playlist_id"),
         playlist_folder=playlist_folder,
+        schedule_day=normalized_day,
     )
     # Immediately do an initial check to populate initial seen_ids without enqueuing entire backlog
     try:
@@ -2282,11 +2275,19 @@ async def delete_subscription(sub_id: str):
 
 @app.patch("/api/subscriptions/{sub_id}")
 async def update_subscription(sub_id: str, req: SubscriptionUpdateRequest):
+    schedule_day_arg: Optional[str] = None
+    if req.schedule_day is not None:
+        try:
+            schedule_day_arg = subscriptions.normalize_schedule_day(req.schedule_day) or ""
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
     updated = await subscriptions.subscription_manager.update_subscription(
         sub_id=sub_id,
         enabled=req.enabled,
         interval_seconds=req.interval_seconds,
-        title=req.title
+        title=req.title,
+        schedule_day=schedule_day_arg,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Subscription not found.")

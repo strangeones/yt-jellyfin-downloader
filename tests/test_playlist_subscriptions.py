@@ -235,6 +235,101 @@ class TestPlaylistSubscriptions(unittest.IsolatedAsyncioTestCase):
         o_idx = cmd.index("-o")
         self.assertTrue(cmd[o_idx + 1].startswith("/jellyfin/youtube/The Yard Podcast/"))
 
+    def test_normalize_schedule_day_and_should_check(self):
+        from datetime import datetime
+
+        self.assertEqual(subscriptions.normalize_schedule_day("Thursday"), "thursday")
+        self.assertEqual(subscriptions.normalize_schedule_day("  MONDAY "), "monday")
+        self.assertIsNone(subscriptions.normalize_schedule_day(""))
+        self.assertIsNone(subscriptions.normalize_schedule_day(None))
+        with self.assertRaises(ValueError):
+            subscriptions.normalize_schedule_day("funday")
+
+        # 2026-12-31 is a Thursday (weekday == 3)
+        thursday_noon = datetime(2026, 12, 31, 12, 0, 0)
+        wednesday_noon = datetime(2026, 12, 30, 12, 0, 0)
+        next_thursday = datetime(2027, 1, 7, 12, 0, 0)
+
+        # Daily (86400s)
+        daily_sub = {
+            "enabled": True,
+            "interval_seconds": 86400,
+            "last_checked": "2026-12-30T12:00:00",
+        }
+        self.assertFalse(subscriptions.should_check_subscription(daily_sub, now=datetime(2026, 12, 30, 23, 0, 0)))
+        self.assertTrue(subscriptions.should_check_subscription(daily_sub, now=thursday_noon))
+
+        # Weekly without specific day (604800s)
+        weekly_any_sub = {
+            "enabled": True,
+            "interval_seconds": 604800,
+            "schedule_day": "",
+            "last_checked": "2026-12-31T12:00:00",
+        }
+        self.assertFalse(subscriptions.should_check_subscription(weekly_any_sub, now=datetime(2027, 1, 5, 12, 0, 0)))
+        self.assertTrue(subscriptions.should_check_subscription(weekly_any_sub, now=next_thursday))
+
+        # Weekly with specific day = thursday
+        weekly_thu_sub = {
+            "enabled": True,
+            "interval_seconds": 604800,
+            "schedule_day": "thursday",
+            "last_checked": "2026-12-24T15:00:00",
+        }
+        # Wrong day -> False
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=wednesday_noon))
+        # Right day, last checked last week -> True
+        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_noon))
+        # Right day, already checked today -> False
+        weekly_thu_sub["last_checked"] = "2026-12-31T08:00:00"
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_noon))
+        # Next week on Thursday -> True
+        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=next_thursday))
+
+    def test_weekly_schedule_day_api_create_and_update(self):
+        mock_meta = {
+            "title": "The Yard Podcast",
+            "avatar_url": "",
+            "channel_id": "",
+            "playlist_id": "PL_YARD_123",
+            "subscription_type": "playlist",
+            "platform": "youtube",
+            "url": "https://www.youtube.com/playlist?list=PL_YARD_123",
+        }
+        with patch("backend.subscriptions.extract_channel_metadata", new=AsyncMock(return_value=mock_meta)), \
+             patch("backend.subscriptions.check_subscription_new_videos", new=AsyncMock(return_value=[])):
+            bad_res = self.client.post(
+                "/api/subscriptions",
+                json={
+                    "url": "https://www.youtube.com/playlist?list=PL_YARD_123",
+                    "interval_seconds": 604800,
+                    "schedule_day": "notaday",
+                },
+            )
+            self.assertEqual(bad_res.status_code, 400)
+
+            res = self.client.post(
+                "/api/subscriptions",
+                json={
+                    "url": "https://www.youtube.com/playlist?list=PL_YARD_123",
+                    "interval_seconds": 604800,
+                    "schedule_day": "Thursday",
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertEqual(data["interval_seconds"], 604800)
+            self.assertEqual(data["schedule_day"], "thursday")
+
+            # Switch to daily (86400) clears schedule_day
+            patch_res = self.client.patch(
+                f"/api/subscriptions/{data['id']}",
+                json={"interval_seconds": 86400},
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            self.assertEqual(patch_res.json()["interval_seconds"], 86400)
+            self.assertEqual(patch_res.json()["schedule_day"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
