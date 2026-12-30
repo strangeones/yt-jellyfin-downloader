@@ -248,6 +248,8 @@ VALID_WEEKDAYS = (
     "sunday",
 )
 WEEKDAY_TO_INDEX = {name: idx for idx, name in enumerate(VALID_WEEKDAYS)}
+DEFAULT_WEEKLY_CHECK_HOUR_UTC = 22  # 10:00 PM GMT
+DEFAULT_WEEKLY_CHECK_MINUTE_UTC = 0
 
 
 def normalize_schedule_day(day: Optional[str]) -> Optional[str]:
@@ -273,17 +275,34 @@ def should_check_subscription(sub: Dict[str, Any], now: Optional[datetime] = Non
     except ValueError:
         schedule_day = None
 
-    if interval >= 604800 and schedule_day:
-        target_weekday = WEEKDAY_TO_INDEX[schedule_day]
-        if now.weekday() != target_weekday:
-            return False
-        if not last_checked:
-            return True
-        try:
-            last_dt = datetime.fromisoformat(last_checked)
-            return last_dt.date() < now.date()
-        except Exception:
-            return True
+    if interval >= 604800:
+        scheduled_dt = now.replace(
+            hour=DEFAULT_WEEKLY_CHECK_HOUR_UTC,
+            minute=DEFAULT_WEEKLY_CHECK_MINUTE_UTC,
+            second=0,
+            microsecond=0,
+        )
+        if schedule_day:
+            target_weekday = WEEKDAY_TO_INDEX[schedule_day]
+            if now.weekday() != target_weekday or now < scheduled_dt:
+                return False
+            if not last_checked:
+                return True
+            try:
+                last_dt = datetime.fromisoformat(last_checked)
+                return last_dt < scheduled_dt
+            except Exception:
+                return True
+        else:
+            if now < scheduled_dt:
+                return False
+            if not last_checked:
+                return True
+            try:
+                last_dt = datetime.fromisoformat(last_checked)
+                return (now.date() - last_dt.date()).days >= 7 and last_dt < scheduled_dt
+            except Exception:
+                return True
 
     if not last_checked:
         return True

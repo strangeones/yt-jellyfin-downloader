@@ -246,9 +246,12 @@ class TestPlaylistSubscriptions(unittest.IsolatedAsyncioTestCase):
             subscriptions.normalize_schedule_day("funday")
 
         # 2026-12-31 is a Thursday (weekday == 3)
-        thursday_noon = datetime(2026, 12, 31, 12, 0, 0)
-        wednesday_noon = datetime(2026, 12, 30, 12, 0, 0)
-        next_thursday = datetime(2027, 1, 7, 12, 0, 0)
+        thursday_before_10pm = datetime(2026, 12, 31, 21, 59, 0)
+        thursday_at_10pm = datetime(2026, 12, 31, 22, 0, 0)
+        thursday_after_10pm = datetime(2026, 12, 31, 22, 5, 0)
+        wednesday_at_10pm = datetime(2026, 12, 30, 22, 0, 0)
+        next_thursday_before_10pm = datetime(2027, 1, 7, 21, 59, 0)
+        next_thursday_at_10pm = datetime(2027, 1, 7, 22, 0, 0)
 
         # Daily (86400s)
         daily_sub = {
@@ -257,34 +260,38 @@ class TestPlaylistSubscriptions(unittest.IsolatedAsyncioTestCase):
             "last_checked": "2026-12-30T12:00:00",
         }
         self.assertFalse(subscriptions.should_check_subscription(daily_sub, now=datetime(2026, 12, 30, 23, 0, 0)))
-        self.assertTrue(subscriptions.should_check_subscription(daily_sub, now=thursday_noon))
+        self.assertTrue(subscriptions.should_check_subscription(daily_sub, now=thursday_at_10pm))
 
-        # Weekly without specific day (604800s)
+        # Weekly without specific day (604800s, defaults to 10:00 PM GMT)
         weekly_any_sub = {
             "enabled": True,
             "interval_seconds": 604800,
             "schedule_day": "",
-            "last_checked": "2026-12-31T12:00:00",
+            "last_checked": "2026-12-31T22:00:01",
         }
-        self.assertFalse(subscriptions.should_check_subscription(weekly_any_sub, now=datetime(2027, 1, 5, 12, 0, 0)))
-        self.assertTrue(subscriptions.should_check_subscription(weekly_any_sub, now=next_thursday))
+        self.assertFalse(subscriptions.should_check_subscription(weekly_any_sub, now=datetime(2027, 1, 5, 22, 0, 0)))
+        self.assertFalse(subscriptions.should_check_subscription(weekly_any_sub, now=next_thursday_before_10pm))
+        self.assertTrue(subscriptions.should_check_subscription(weekly_any_sub, now=next_thursday_at_10pm))
 
-        # Weekly with specific day = thursday
+        # Weekly with specific day = thursday (defaults to 10:00 PM GMT)
         weekly_thu_sub = {
             "enabled": True,
             "interval_seconds": 604800,
             "schedule_day": "thursday",
-            "last_checked": "2026-12-24T15:00:00",
+            "last_checked": "2026-12-24T22:00:05",
         }
         # Wrong day -> False
-        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=wednesday_noon))
-        # Right day, last checked last week -> True
-        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_noon))
-        # Right day, already checked today -> False
-        weekly_thu_sub["last_checked"] = "2026-12-31T08:00:00"
-        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_noon))
-        # Next week on Thursday -> True
-        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=next_thursday))
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=wednesday_at_10pm))
+        # Right day, before 10pm GMT -> False
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_before_10pm))
+        # Right day, at 10pm GMT, last checked last week -> True
+        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_at_10pm))
+        # Right day, already checked at 22:00:01 today -> False
+        weekly_thu_sub["last_checked"] = "2026-12-31T22:00:01"
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=thursday_after_10pm))
+        # Next week on Thursday: before 10pm -> False, at 10pm -> True
+        self.assertFalse(subscriptions.should_check_subscription(weekly_thu_sub, now=next_thursday_before_10pm))
+        self.assertTrue(subscriptions.should_check_subscription(weekly_thu_sub, now=next_thursday_at_10pm))
 
     def test_weekly_schedule_day_api_create_and_update(self):
         mock_meta = {
