@@ -284,7 +284,7 @@
             <section id="view-automonitor" class="tab-view container glass-panel hidden" role="tabpanel" aria-labelledby="nav-tab-automonitor">
                 <header>
                     <h1>Auto-Monitor Subscriptions</h1>
-                    <p>Track creator channels and automatically download new videos to platform directories.</p>
+                    <p>Track creator channels and YouTube playlists to automatically download new episodes.</p>
                 </header>
 
                 <form id="subscribe-form" class="subscribe-form">
@@ -296,7 +296,7 @@
                                 <line x1="20" y1="8" x2="20" y2="14"></line>
                                 <line x1="23" y1="11" x2="17" y2="11"></line>
                             </svg>
-                            <input type="text" id="subscribe-input" placeholder="Enter YouTube channel or TikTok creator URL (e.g. @handle)..." aria-label="Creator or Channel URL" required autocomplete="off" spellcheck="false">
+                            <input type="text" id="subscribe-input" placeholder="Enter YouTube channel, YouTube playlist, or TikTok creator URL..." aria-label="Creator, Channel, or Playlist URL" required autocomplete="off" spellcheck="false">
                         </div>
                         <div class="interval-selector-wrapper">
                             <label for="subscribe-interval" class="visually-hidden">Check Interval</label>
@@ -327,7 +327,7 @@
                     </div>
 
                     <div id="subscriptions-list" class="subscriptions-grid" aria-live="polite">
-                        <div class="empty-state">No monitored creators yet. Add a YouTube channel or TikTok creator URL above.</div>
+                        <div class="empty-state">No monitored creators or playlists yet. Add a YouTube channel, YouTube playlist, or TikTok creator URL above.</div>
                     </div>
                 </div>
             </section>

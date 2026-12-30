@@ -107,7 +107,10 @@ class SubscriptionManager:
         platform: Optional[str] = None,
         avatar_url: Optional[str] = None,
         channel_id: Optional[str] = None,
-        interval_seconds: Optional[int] = None
+        interval_seconds: Optional[int] = None,
+        subscription_type: Optional[str] = None,
+        playlist_id: Optional[str] = None,
+        playlist_folder: Optional[str] = None,
     ) -> Dict[str, Any]:
         async with self._lock:
             subs = self._load_sync()
@@ -119,16 +122,29 @@ class SubscriptionManager:
                     return s
 
             detected_platform = platform or detect_platform(url)
+            detected_playlist_id = playlist_id if playlist_id is not None else extract_youtube_playlist_id(url)
+            detected_sub_type = subscription_type or (
+                "playlist" if (detected_playlist_id or is_youtube_playlist_url(url)) else "channel"
+            )
             default_interval = 15 if detected_platform == "tiktok" else 60
             chosen_interval = interval_seconds if interval_seconds is not None else default_interval
+
+            default_title = (
+                "TikTok Creator"
+                if detected_platform == "tiktok"
+                else ("YouTube Playlist" if detected_sub_type == "playlist" else "YouTube Channel")
+            )
 
             sub = {
                 "id": str(uuid.uuid4()),
                 "url": url,
-                "title": title or ("TikTok Creator" if detected_platform == "tiktok" else "YouTube Channel"),
+                "title": title or default_title,
                 "platform": detected_platform,
+                "subscription_type": detected_sub_type,
                 "avatar_url": avatar_url or "",
                 "channel_id": channel_id or "",
+                "playlist_id": detected_playlist_id or "",
+                "playlist_folder": playlist_folder or "",
                 "interval_seconds": int(chosen_interval),
                 "enabled": True,
                 "last_checked": None,
@@ -146,6 +162,7 @@ class SubscriptionManager:
         title: Optional[str] = None,
         avatar_url: Optional[str] = None,
         channel_id: Optional[str] = None,
+        playlist_folder: Optional[str] = None,
         last_checked: Optional[str] = None,
         seen_ids: Optional[List[str]] = None
     ) -> Optional[Dict[str, Any]]:
@@ -164,6 +181,8 @@ class SubscriptionManager:
                         s["avatar_url"] = avatar_url
                     if channel_id is not None:
                         s["channel_id"] = channel_id
+                    if playlist_folder is not None:
+                        s["playlist_folder"] = playlist_folder
                     if last_checked is not None:
                         s["last_checked"] = last_checked
                     if seen_ids is not None:
@@ -182,9 +201,9 @@ class SubscriptionManager:
                 if s.get("id") == sub_id:
                     existing = list(s.get("seen_ids", []))
                     combined = list(dict.fromkeys(existing + new_ids))
-                    # Retain up to last 1000 IDs to avoid unbounded growth
-                    if len(combined) > 1000:
-                        combined = combined[-1000:]
+                    # Retain up to last 5000 IDs to avoid unbounded growth while supporting long playlists
+                    if len(combined) > 5000:
+                        combined = combined[-5000:]
                     s["seen_ids"] = combined
                     s["last_checked"] = datetime.utcnow().isoformat()
                     updated_sub = dict(s)
@@ -215,6 +234,19 @@ def detect_platform(url: str) -> str:
     return "youtube"
 
 
+def extract_youtube_playlist_id(url: str) -> str:
+    s = (url or "").strip()
+    lower = s.lower()
+    if "youtube.com" not in lower and "youtu.be" not in lower:
+        return ""
+    m = re.search(r'[?&]list=([a-zA-Z0-9_-]+)', s)
+    return m.group(1) if m else ""
+
+
+def is_youtube_playlist_url(url: str) -> bool:
+    return bool(extract_youtube_playlist_id(url))
+
+
 def normalize_subscription_url(input_str: str) -> str:
     s = (input_str or "").strip()
     if not s:
@@ -230,6 +262,8 @@ def normalize_subscription_url(input_str: str) -> str:
         else:
             s = f"https://{s}"
     s = s.rstrip('/')
+    if is_youtube_playlist_url(s):
+        return f"https://www.youtube.com/playlist?list={extract_youtube_playlist_id(s)}"
     if "youtube.com" in s:
         s = re.sub(r'/(videos|shorts|streams|playlists|featured|about)$', '', s)
     return s
@@ -282,8 +316,63 @@ def _extract_youtube_meta_sync(url: str) -> Dict[str, Any]:
         "title": title or "YouTube Channel",
         "avatar_url": avatar_url or "",
         "channel_id": channel_id or "",
+        "playlist_id": "",
+        "subscription_type": "channel",
         "platform": "youtube",
         "url": norm_url
+    }
+
+
+def _extract_youtube_playlist_meta_sync(url: str) -> Dict[str, Any]:
+    playlist_id = extract_youtube_playlist_id(url)
+    norm_url = f"https://www.youtube.com/playlist?list={playlist_id}" if playlist_id else normalize_subscription_url(url)
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+    }
+
+    title = ""
+    avatar_url = ""
+
+    # Try YouTube playlist Atom RSS feed first for a clean playlist title
+    if playlist_id:
+        rss_url = f"https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}"
+        try:
+            req = urllib.request.Request(rss_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                xml_data = resp.read()
+            root = ET.fromstring(xml_data)
+            title_el = root.find('{http://www.w3.org/2005/Atom}title')
+            if title_el is not None and title_el.text:
+                title = title_el.text.strip()
+        except Exception as e:
+            print(f"[Subscriptions] Playlist RSS meta error for {playlist_id}: {e}")
+
+    # Fetch playlist HTML for thumbnail (og:image) and fallback title
+    try:
+        req = urllib.request.Request(norm_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode('utf-8', errors='ignore')
+        if not title:
+            m_title = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+            if not m_title:
+                m_title = re.search(r'<title>([^<]+)</title>', html)
+            if m_title:
+                title = m_title.group(1).replace(" - YouTube", "").strip()
+        m_avatar = re.search(r'<meta property="og:image" content="([^"]+)"', html)
+        if m_avatar:
+            avatar_url = m_avatar.group(1).strip()
+    except Exception as e:
+        print(f"[Subscriptions] Playlist HTML meta error for {norm_url}: {e}")
+
+    return {
+        "title": title or "YouTube Playlist",
+        "avatar_url": avatar_url or "",
+        "channel_id": "",
+        "playlist_id": playlist_id,
+        "subscription_type": "playlist",
+        "platform": "youtube",
+        "url": norm_url,
     }
 
 
@@ -337,26 +426,33 @@ def _extract_tiktok_meta_sync(url: str) -> Dict[str, Any]:
         "title": title,
         "avatar_url": avatar_url,
         "channel_id": "",
+        "playlist_id": "",
+        "subscription_type": "channel",
         "platform": "tiktok",
         "url": norm_url
     }
 
 
 async def extract_channel_metadata(url: str) -> Dict[str, Any]:
-    """Auto-extract creator title, platform, avatar, and channel ID."""
+    """Auto-extract creator/playlist title, platform, avatar, and IDs."""
     platform = detect_platform(url)
+    is_playlist = platform == "youtube" and is_youtube_playlist_url(url)
     try:
         if platform == "tiktok":
             meta = await asyncio.to_thread(_extract_tiktok_meta_sync, url)
+        elif is_playlist:
+            meta = await asyncio.to_thread(_extract_youtube_playlist_meta_sync, url)
         else:
             meta = await asyncio.to_thread(_extract_youtube_meta_sync, url)
         return meta
     except Exception as e:
         print(f"[Subscriptions] Error extracting metadata for {url}: {e}")
         return {
-            "title": "TikTok Creator" if platform == "tiktok" else "YouTube Channel",
+            "title": "TikTok Creator" if platform == "tiktok" else ("YouTube Playlist" if is_playlist else "YouTube Channel"),
             "avatar_url": "",
             "channel_id": "",
+            "playlist_id": extract_youtube_playlist_id(url) if is_playlist else "",
+            "subscription_type": "playlist" if is_playlist else "channel",
             "platform": platform,
             "url": normalize_subscription_url(url)
         }
@@ -495,6 +591,84 @@ async def _check_ytdlp_fallback(url: str, cookies_path: Optional[str] = None) ->
     return []
 
 
+def _check_youtube_playlist_rss_sync(playlist_id: str) -> List[Dict[str, Any]]:
+    """Lightweight XML RSS check for YouTube playlists."""
+    if not playlist_id:
+        return []
+    rss_url = f"https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}"
+    req = urllib.request.Request(rss_url, headers={
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_data = resp.read()
+        root = ET.fromstring(xml_data)
+        ns = {
+            'atom': 'http://www.w3.org/2005/Atom',
+            'yt': 'http://www.youtube.com/xml/schemas/2015'
+        }
+        results = []
+        for entry in root.findall('atom:entry', ns):
+            vid_el = entry.find('yt:videoId', ns)
+            title_el = entry.find('atom:title', ns)
+            if vid_el is not None and vid_el.text:
+                vid_id = vid_el.text.strip()
+                title = title_el.text.strip() if title_el is not None and title_el.text else "YouTube Video"
+                results.append({
+                    "id": vid_id,
+                    "url": f"https://www.youtube.com/watch?v={vid_id}",
+                    "title": title
+                })
+        return results
+    except Exception as e:
+        print(f"[Subscriptions] YouTube playlist RSS check error for {playlist_id}: {e}")
+        return []
+
+
+async def _check_ytdlp_playlist_fallback(url: str, cookies_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Full flat-playlist check for YouTube playlists (handles playlists > 15 items regardless of sort order)."""
+    cmd = [
+        "python3", "-m", "yt_dlp",
+        "--flat-playlist",
+        "--yes-playlist",
+        "-J",
+        "--compat-options", "no-youtube-unavailable-videos",
+    ]
+    if cookies_path and os.path.exists(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+    cmd.append(url)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode == 0 and stdout:
+            data = json.loads(stdout)
+            entries = data.get("entries", [])
+            results = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                vid_id = entry.get("id") or ""
+                if not vid_id:
+                    continue
+                v_url = entry.get("url") or entry.get("webpage_url") or f"https://www.youtube.com/watch?v={vid_id}"
+                if not v_url.startswith("http"):
+                    v_url = f"https://www.youtube.com/watch?v={vid_id}"
+                results.append({
+                    "id": vid_id,
+                    "url": v_url,
+                    "title": entry.get("title") or vid_id
+                })
+            return results
+    except Exception as e:
+        print(f"[Subscriptions] yt-dlp playlist fallback error for {url}: {e}")
+    return []
+
+
 async def check_subscription_new_videos(sub: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
     Check subscription for latest items.
@@ -502,9 +676,19 @@ async def check_subscription_new_videos(sub: Dict[str, Any]) -> List[Dict[str, A
     """
     platform = sub.get("platform") or detect_platform(sub.get("url", ""))
     url = sub.get("url", "")
+    sub_type = sub.get("subscription_type") or ("playlist" if is_youtube_playlist_url(url) else "channel")
     items: List[Dict[str, Any]] = []
 
-    if platform == "youtube":
+    if platform == "youtube" and sub_type == "playlist":
+        playlist_id = sub.get("playlist_id") or extract_youtube_playlist_id(url)
+        if playlist_id:
+            items = await asyncio.to_thread(_check_youtube_playlist_rss_sync, playlist_id)
+        if not items or len(items) >= 15:
+            cookies_path = os.getenv("COOKIES_FILE", "/app/data/cookies.txt")
+            full_items = await _check_ytdlp_playlist_fallback(url, cookies_path)
+            if full_items:
+                items = full_items
+    elif platform == "youtube":
         channel_id = sub.get("channel_id")
         if channel_id:
             items = await asyncio.to_thread(_check_youtube_rss_sync, channel_id)

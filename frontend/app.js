@@ -991,7 +991,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                 </div>
                 <div class="search-result-actions">
-                    <button type="button" class="btn-item-queue" title="Queue Playlist">
+                    <button type="button" class="btn-item-queue btn-item-monitor" title="Auto-Monitor Playlist for New Episodes">
+                        <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"></path></svg>
+                        <span>Monitor</span>
+                    </button>
+                    <button type="button" class="btn-item-queue btn-item-queue-pl" title="Queue Playlist">
                         <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                         <span>Queue</span>
                     </button>
@@ -1006,7 +1010,35 @@ document.addEventListener('DOMContentLoaded', () => {
                 form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
             };
 
-            el.querySelector('.btn-item-queue').addEventListener('click', (e) => {
+            const monitorBtn = el.querySelector('.btn-item-monitor');
+            if (monitorBtn) {
+                monitorBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    if (!plUrl) return;
+                    monitorBtn.disabled = true;
+                    monitorBtn.innerHTML = '<span>Adding...</span>';
+                    try {
+                        const res = await fetch('/api/subscriptions', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ url: plUrl })
+                        });
+                        if (res.ok) {
+                            monitorBtn.innerHTML = '<span>Monitored</span>';
+                            showMessage(`Now auto-monitoring playlist "${playlist.title || 'Playlist'}"!`, 'msg-success');
+                            fetchSubscriptions();
+                        } else {
+                            monitorBtn.disabled = false;
+                            monitorBtn.innerHTML = '<span>Monitor</span>';
+                        }
+                    } catch {
+                        monitorBtn.disabled = false;
+                        monitorBtn.innerHTML = '<span>Monitor</span>';
+                    }
+                });
+            }
+
+            el.querySelector('.btn-item-queue-pl').addEventListener('click', (e) => {
                 e.stopPropagation();
                 triggerPlaylist();
             });
@@ -1732,7 +1764,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (subscriptionsData.length === 0) {
             subscriptionsList.innerHTML = `
                 <div class="empty-state">
-                    No monitored creators yet. Add a YouTube channel or TikTok creator URL above.
+                    No monitored creators or playlists yet. Add a YouTube channel, YouTube playlist, or TikTok creator URL above.
                 </div>
             `;
             return;
@@ -1746,6 +1778,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const platform = (sub.platform || 'youtube').toLowerCase();
             const platformLabel = platform === 'tiktok' ? 'TikTok' : 'YouTube';
+            const isPlaylist = sub.subscription_type === 'playlist' || Boolean(sub.playlist_id);
+            const playlistBadgeHtml = isPlaylist ? `<span class="platform-badge playlist">Playlist</span>` : '';
+            const folderMetaHtml = sub.playlist_folder
+                ? `<span>•</span><span>Folder: ${escapeHtml(sub.playlist_folder)}</span>`
+                : '';
             const statusLabel = sub.enabled ? 'Active' : 'Paused';
             const statusClass = sub.enabled ? 'active' : 'paused';
             const intervalLabel = sub.interval_seconds >= 60
@@ -1765,6 +1802,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 ${escapeHtml(sub.title || 'Creator')}
                             </a>
                             <span class="platform-badge ${platform}">${platformLabel}</span>
+                            ${playlistBadgeHtml}
                             <span class="status-badge ${statusClass}">${statusLabel}</span>
                         </div>
                         <div class="sub-meta">
@@ -1773,6 +1811,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             <span>Checked: <strong class="last-checked-label">${formatTimeAgo(sub.last_checked)}</strong></span>
                             <span>•</span>
                             <span>Seen: ${sub.seen_ids ? sub.seen_ids.length : 0} videos</span>
+                            ${folderMetaHtml}
                         </div>
                     </div>
                 </div>

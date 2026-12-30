@@ -2120,7 +2120,12 @@ async def cancel_task(task_id: str):
 # Auto-Monitor Subscriptions & Scheduler
 # ---------------------------------------------------------------------------
 
-async def enqueue_media_item(url: str, title: Optional[str] = None):
+async def enqueue_media_item(
+    url: str,
+    title: Optional[str] = None,
+    playlist_folder: Optional[str] = None,
+    playlist_title: Optional[str] = None,
+):
     """Enqueue single video into existing download queue."""
     if not url or not is_valid_media_url(url):
         return
@@ -2137,6 +2142,9 @@ async def enqueue_media_item(url: str, title: Optional[str] = None):
         "cancelled": False,
         "metadata_fetched": bool(title)
     }
+    if playlist_folder:
+        task["playlist_folder"] = playlist_folder
+        task["playlist_title"] = playlist_title or playlist_folder
     if state_lock:
         async with state_lock:
             queued_tasks.append(task)
@@ -2166,9 +2174,26 @@ async def check_and_enqueue_subscription(sub: Dict[str, Any]) -> int:
     new_ids = [it["id"] for it in new_items]
     await subscriptions.subscription_manager.add_seen_ids(sub_id, new_ids)
 
+    platform = sub.get("platform") or subscriptions.detect_platform(sub.get("url", ""))
+    is_playlist_sub = (
+        sub.get("subscription_type") == "playlist"
+        or bool(sub.get("playlist_id"))
+        or subscriptions.is_youtube_playlist_url(sub.get("url", ""))
+    )
+    playlist_title: Optional[str] = None
+    playlist_folder: Optional[str] = None
+    if platform == "youtube" and is_playlist_sub:
+        playlist_title = sub.get("title") or sub.get("playlist_id") or "YouTube Playlist"
+        playlist_folder = sub.get("playlist_folder") or sanitize_folder_name(playlist_title)
+
     # Enqueue in chronological/oldest-to-newest order or received order
     for item in reversed(new_items):
-        await enqueue_media_item(item["url"], item.get("title"))
+        await enqueue_media_item(
+            item["url"],
+            item.get("title"),
+            playlist_folder=playlist_folder,
+            playlist_title=playlist_title,
+        )
 
     return len(new_items)
 
@@ -2220,13 +2245,20 @@ async def create_subscription(req: SubscriptionCreateRequest):
         raise HTTPException(status_code=400, detail="Creator or channel URL is required.")
 
     meta = await subscriptions.extract_channel_metadata(raw_url)
+    playlist_folder = ""
+    if meta.get("subscription_type") == "playlist" and meta.get("platform") == "youtube":
+        playlist_folder = sanitize_folder_name(meta.get("title") or meta.get("playlist_id") or "YouTube Playlist")
+
     sub = await subscriptions.subscription_manager.add_subscription(
         url=meta.get("url") or raw_url,
         title=meta.get("title"),
         platform=meta.get("platform"),
         avatar_url=meta.get("avatar_url"),
         channel_id=meta.get("channel_id"),
-        interval_seconds=req.interval_seconds
+        interval_seconds=req.interval_seconds,
+        subscription_type=meta.get("subscription_type"),
+        playlist_id=meta.get("playlist_id"),
+        playlist_folder=playlist_folder,
     )
     # Immediately do an initial check to populate initial seen_ids without enqueuing entire backlog
     try:
