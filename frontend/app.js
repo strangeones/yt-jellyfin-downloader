@@ -1308,10 +1308,10 @@ document.addEventListener('DOMContentLoaded', () => {
             errorHtml = `<div class="task-error">${escapeHtml(task.error)}</div>`;
         }
 
-        const isPending = task.status === 'queued' || task.status === 'downloading';
+        const isPending = task.status === 'queued' || task.status === 'downloading' || task.status === 'retrying';
         
         let progressHtml = '';
-        if (task.status === 'downloading') {
+        if (task.status === 'downloading' || task.status === 'retrying') {
             const progress = task.progress || 0;
             progressHtml = `
                 <div class="progress-container">
@@ -1325,6 +1325,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 </div>
             `;
         }
+
+        const folderLabel = task.playlist_folder || task.playlist_title;
+        const folderHtml = folderLabel ? `Folder: ${escapeHtml(folderLabel)} | ` : '';
 
         div.innerHTML = `
             <div class="task-header">
@@ -1342,7 +1345,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div class="dot ${escapeHtml(task.status)}"></div>
                     ${escapeHtml(task.status).charAt(0).toUpperCase() + escapeHtml(task.status).slice(1)}
                 </span>
-                <span>Size: ${escapeHtml(task.size) || 'Unknown'} | Added: ${addedAt}</span>
+                <span>${folderHtml}Size: ${escapeHtml(task.size) || 'Unknown'} | Added: ${addedAt}</span>
             </div>
             ${errorHtml}
         `;

@@ -15,7 +15,7 @@ services:
       - APP_USERNAME=admin
       - APP_PASSWORD=supersecretpassword
     volumes:
-      # Persistent storage for authentication credentials (auth.json)
+      # Persistent storage for authentication credentials (auth.json), subscriptions, and queue state (queue_state.json)
       - ./data:/app/data
       # Map your host media library directory to /app/media inside the container
       - /path/to/your/jellyfin/youtube/library:/app/media

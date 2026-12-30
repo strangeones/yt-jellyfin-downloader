@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from backend import auth
 from backend import subscriptions
+from backend import queue_state
 
 AUTO_UPDATE_YTDLP = os.getenv("AUTO_UPDATE_YTDLP", "false").lower() == "true"
 
@@ -123,8 +124,10 @@ queue = asyncio.Queue()
 current_task = None
 queued_tasks = []
 history = []
+pending_playlists: List[str] = []
 active_process = None
 state_lock = None
+shutting_down = False
 
 def is_valid_youtube_url(url: str) -> bool:
     pattern = r'^(https?://)?([a-zA-Z0-9-]+\.)*(youtube\.com|youtu\.be)/.+$'
@@ -181,18 +184,49 @@ async def fetch_metadata(task):
         task['error'] = str(e)
     finally:
         task['metadata_fetched'] = True
+        persist_state_unlocked()
 
 async def fetch_playlist(url: str):
+    if state_lock:
+        async with state_lock:
+            if url not in pending_playlists:
+                pending_playlists.append(url)
+            persist_state_unlocked()
+    else:
+        if url not in pending_playlists:
+            pending_playlists.append(url)
+        persist_state_unlocked()
+
     try:
         cmd = ["yt-dlp", "--flat-playlist", "--yes-playlist", "-J"]
         if "youtube.com" in url or "youtu.be" in url:
             cmd.extend(["--compat-options", "no-youtube-unavailable-videos"])
         cmd.extend(get_ytdlp_base_args(url))
         cmd.append(url)
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, _ = await proc.communicate()
-        if proc.returncode == 0:
-            info = json.loads(stdout)
+
+        info = None
+        for attempt in range(1, 4):
+            if shutting_down:
+                return
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout, _ = await proc.communicate()
+            if proc.returncode == 0 and stdout:
+                info = json.loads(stdout)
+                break
+            if attempt < 3 and not shutting_down:
+                _, base_delay, _ = _get_retry_config()
+                retry_delay = min(15.0, (base_delay if base_delay > 0 else 0.0) * attempt)
+                if retry_delay > 0:
+                    await asyncio.sleep(retry_delay)
+
+        if info:
+            playlist_title = (info.get('title') or info.get('playlist_title') or '').strip()
+            playlist_id = str(info.get('id') or '').strip()
+            if is_valid_youtube_url(url):
+                playlist_folder = sanitize_folder_name(playlist_title or playlist_id or "YouTube Playlist")
+            else:
+                playlist_folder = None
+
             entries = info.get('entries', [])
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -221,16 +255,48 @@ async def fetch_playlist(url: str):
                         "cancelled": False,
                         "metadata_fetched": True
                     }
+                    if playlist_folder:
+                        task["playlist_title"] = playlist_title or playlist_folder
+                        task["playlist_folder"] = playlist_folder
+
+                    duplicate = False
                     if state_lock:
                         async with state_lock:
-                            queued_tasks.append(task)
+                            existing = ([current_task] if current_task else []) + queued_tasks
+                            duplicate = any(
+                                t.get("url") == video_url and t.get("playlist_folder") == playlist_folder and not t.get("cancelled")
+                                for t in existing
+                            )
+                            if not duplicate:
+                                queued_tasks.append(task)
+                                persist_state_unlocked()
                     else:
-                        queued_tasks.append(task)
-                    await queue.put(task)
+                        existing = ([current_task] if current_task else []) + queued_tasks
+                        duplicate = any(
+                            t.get("url") == video_url and t.get("playlist_folder") == playlist_folder and not t.get("cancelled")
+                            for t in existing
+                        )
+                        if not duplicate:
+                            queued_tasks.append(task)
+                            persist_state_unlocked()
+
+                    if not duplicate:
+                        await queue.put(task)
                     # We intentionally skip launching fetch_metadata(task) here to 
                     # safely queue mix items without spawning hundreds of subprocesses.
     except Exception as e:
         print(f"Error fetching playlist: {e}")
+    finally:
+        if not shutting_down:
+            if state_lock:
+                async with state_lock:
+                    if url in pending_playlists:
+                        pending_playlists.remove(url)
+                    persist_state_unlocked()
+            else:
+                if url in pending_playlists:
+                    pending_playlists.remove(url)
+                persist_state_unlocked()
 
 async def update_yt_dlp():
     if not AUTO_UPDATE_YTDLP:
@@ -249,11 +315,77 @@ async def update_yt_dlp():
             print(f"Failed to update yt-dlp: {e}")
         await asyncio.sleep(86400) # Update daily
 
-def get_media_dir(url: str) -> str:
+def sanitize_folder_name(name: Optional[str], fallback: str = "YouTube Playlist") -> str:
+    if not name or not isinstance(name, str):
+        return fallback
+    # Strip ASCII control characters
+    cleaned = re.sub(r'[\x00-\x1f\x7f]', '', name)
+    # Replace filesystem-unsafe characters
+    cleaned = re.sub(r'[<>:"/\\|?*]', '_', cleaned)
+    # Neutralize path traversal sequences
+    cleaned = cleaned.replace('..', '_')
+    # Collapse whitespace and strip leading/trailing spaces and dots
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .')
+    # Enforce reasonable folder name length
+    cleaned = cleaned[:120].strip(' .')
+    if not cleaned or not cleaned.strip(' ._'):
+        return fallback
+    return cleaned
+
+def get_media_dir(url: str, playlist_folder: Optional[str] = None) -> str:
     media_base_dir = os.getenv("MEDIA_DIR", "/app/media")
     if is_valid_tiktok_url(url):
         return os.getenv("TIKTOK_MEDIA_DIR", os.path.join(media_base_dir, "tiktok"))
-    return os.getenv("YOUTUBE_MEDIA_DIR", media_base_dir)
+    yt_dir = os.getenv("YOUTUBE_MEDIA_DIR", media_base_dir)
+    if playlist_folder:
+        safe_folder = sanitize_folder_name(playlist_folder, fallback="")
+        if safe_folder:
+            return os.path.join(yt_dir, safe_folder)
+    return yt_dir
+
+def persist_state_unlocked():
+    queue_state.save_queue_state(current_task, queued_tasks, history, pending_playlists)
+
+async def persist_state():
+    if state_lock:
+        async with state_lock:
+            persist_state_unlocked()
+    else:
+        persist_state_unlocked()
+
+PERMANENT_ERROR_PATTERNS = (
+    "video unavailable",
+    "private video",
+    "this video has been removed",
+    "members-only",
+    "unsupported url",
+    "account associated with this video has been terminated",
+    "copyright claim",
+    "sign in to confirm your age",
+    "uploader has not made this video available",
+    "this live event will begin",
+)
+
+def is_permanent_download_error(error_text: str) -> bool:
+    if not error_text:
+        return False
+    lowered = error_text.lower()
+    return any(pat in lowered for pat in PERMANENT_ERROR_PATTERNS)
+
+def _get_retry_config() -> tuple:
+    try:
+        max_retries = max(0, int(os.getenv("DOWNLOAD_MAX_RETRIES", "5")))
+    except ValueError:
+        max_retries = 5
+    try:
+        base_delay = max(0.0, float(os.getenv("DOWNLOAD_RETRY_BASE_DELAY", "5")))
+    except ValueError:
+        base_delay = 5.0
+    try:
+        max_delay = max(base_delay, float(os.getenv("DOWNLOAD_RETRY_MAX_DELAY", "120")))
+    except ValueError:
+        max_delay = max(base_delay, 120.0)
+    return max_retries, base_delay, max_delay
 
 async def download_worker():
     global current_task, active_process, state_lock
@@ -263,10 +395,14 @@ async def download_worker():
             queue.task_done()
             continue
             
-        while not task.get('metadata_fetched', False) and not task.get('cancelled'):
+        while not task.get('metadata_fetched', False) and not task.get('cancelled') and not shutting_down:
             await asyncio.sleep(0.5)
             
         if task.get('cancelled'):
+            queue.task_done()
+            continue
+
+        if shutting_down:
             queue.task_done()
             continue
             
@@ -275,23 +411,31 @@ async def download_worker():
                 current_task = task
                 if task in queued_tasks:
                     queued_tasks.remove(task)
+                task['status'] = 'downloading'
+                persist_state_unlocked()
         else:
             current_task = task
             if task in queued_tasks:
                 queued_tasks.remove(task)
+            task['status'] = 'downloading'
+            persist_state_unlocked()
             
-        task['status'] = 'downloading'
         task['expected_files'] = 1
         task['current_file_index'] = 0
         
         try:
-            media_dir = get_media_dir(task["url"])
+            media_dir = get_media_dir(task["url"], task.get("playlist_folder"))
             os.makedirs(media_dir, exist_ok=True)
             
             cmd = [
                 "yt-dlp",
                 "--newline",
                 "--no-playlist",
+                "--continue",
+                "--part",
+                "--retries", os.getenv("YTDLP_RETRIES", "10"),
+                "--fragment-retries", os.getenv("YTDLP_FRAGMENT_RETRIES", "10"),
+                "--retry-sleep", "exp=1:30",
                 "--write-info-json",
                 "--write-thumbnail",
                 "--embed-metadata",
@@ -301,110 +445,200 @@ async def download_worker():
                 "-o", f"{media_dir}/%(uploader,channel,creator,uploader_id)s - %(upload_date)s - %(title,id).120s [%(id)s].%(ext)s",
                 task['url']
             ]
-            
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
-            )
-            
-            if state_lock:
-                async with state_lock:
+
+            while True:
+                task['expected_files'] = 1
+                task['current_file_index'] = 0
+                error_lines: List[str] = []
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT
+                )
+                
+                if state_lock:
+                    async with state_lock:
+                        active_process = proc
+                        if task.get('cancelled') or shutting_down:
+                            try:
+                                active_process.terminate()
+                            except Exception:
+                                pass
+                else:
                     active_process = proc
-                    if task.get('cancelled'):
+                    if task.get('cancelled') or shutting_down:
                         try:
                             active_process.terminate()
                         except Exception:
                             pass
-            else:
-                active_process = proc
-                if task.get('cancelled'):
+                
+                async def read_output():
+                    while True:
+                        line = await proc.stdout.readline()
+                        if not line:
+                            break
+                        line = line.decode('utf-8', errors='replace').strip()
+                        if not line:
+                            continue
+
+                        if "ERROR:" in line:
+                            error_lines.append(line)
+                        
+                        if line.startswith("[info]"):
+                            format_match = re.search(r'Downloading \d+ format\(s\):\s*(.+)', line)
+                            if format_match:
+                                task['expected_files'] = len(format_match.group(1).split('+'))
+                                
+                        elif line.startswith("[download] Destination:"):
+                            if not re.search(r'\.(webp|jpg|png|vtt|srt|json)$', line, re.IGNORECASE):
+                                task['current_file_index'] += 1
+                            
+                        elif "has already been downloaded" in line:
+                            if not re.search(r'\.(webp|jpg|png|vtt|srt|json)( \(.+\))?$', line, re.IGNORECASE):
+                                task['current_file_index'] += 1
+                                
+                        elif line.startswith("[Merger]") or line.startswith("[Metadata]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[ThumbnailsConvertor]"):
+                            task['progress'] = 100.0
+                            task['eta'] = "Processing media..."
+                            
+                        elif line.startswith("[download]"):
+                            perc_match = re.search(r'([0-9\.]+)%', line)
+                            if perc_match:
+                                raw_progress = float(perc_match.group(1))
+                                expected = task.get('expected_files', 1)
+                                current = task.get('current_file_index', 1)
+                                
+                                if current == 0:
+                                    current = 1
+                                    
+                                if current > expected:
+                                    expected = current
+                                    
+                                base_progress = (current - 1) * 100.0
+                                task['progress'] = round((base_progress + raw_progress) / expected, 1)
+                                
+                            size_match = re.search(r'of\s+~?\s*([0-9\.]+[a-zA-Z]+)', line)
+                            if size_match:
+                                if task.get('size') in ('Calculating...', 'Unknown size', 'Unknown'):
+                                    task['size'] = size_match.group(1)
+                                
+                            eta_match = re.search(r'ETA\s+([0-9:]+)', line)
+                            if eta_match:
+                                task['eta'] = eta_match.group(1)
+                                
+                read_task = asyncio.create_task(read_output())
+                wait_task = asyncio.create_task(proc.wait())
+                
+                done, pending = await asyncio.wait(
+                    [read_task, wait_task], 
+                    return_when=asyncio.FIRST_COMPLETED
+                )
+                
+                if wait_task in done:
+                    read_task.cancel()
                     try:
-                        active_process.terminate()
-                    except Exception:
+                        await read_task
+                    except asyncio.CancelledError:
                         pass
-            
-            async def read_output():
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
+                else:
+                    await wait_task
+                
+                if task.get('cancelled'):
+                    task['status'] = 'cancelled'
+                    break
+                if shutting_down:
+                    break
+                if proc.returncode == 0:
+                    task['status'] = 'completed'
+                    task['progress'] = 100.0
+                    task['eta'] = "00:00"
+                    task.pop('error', None)
+                    break
+
+                last_error = error_lines[-1] if error_lines else "Download failed or was interrupted."
+                max_retries, base_delay, max_delay = _get_retry_config()
+                retry_count = int(task.get('retry_count', 0))
+
+                if not is_permanent_download_error(last_error) and retry_count < max_retries and not task.get('cancelled') and not shutting_down:
+                    retry_count += 1
+                    task['retry_count'] = retry_count
+                    delay = min(max_delay, base_delay * (2 ** (retry_count - 1)))
+                    delay_secs = int(round(delay))
+                    task['status'] = 'retrying'
+                    task['eta'] = f"Retrying in {delay_secs}s..."
+                    task['error'] = f"{last_error} (Retry {retry_count}/{max_retries} in {delay_secs}s)"
+                    await persist_state()
+
+                    if delay > 0:
+                        elapsed = 0.0
+                        while elapsed < delay and not task.get('cancelled') and not shutting_down:
+                            step = min(0.2, delay - elapsed)
+                            await asyncio.sleep(step)
+                            elapsed += step
+
+                    if task.get('cancelled'):
+                        task['status'] = 'cancelled'
                         break
-                    line = line.decode('utf-8').strip()
-                    
-                    if line.startswith("[info]"):
-                        format_match = re.search(r'Downloading \d+ format\(s\):\s*(.+)', line)
-                        if format_match:
-                            task['expected_files'] = len(format_match.group(1).split('+'))
-                            
-                    elif line.startswith("[download] Destination:"):
-                        if not re.search(r'\.(webp|jpg|png|vtt|srt|json)$', line, re.IGNORECASE):
-                            task['current_file_index'] += 1
-                        
-                    elif "has already been downloaded" in line:
-                        if not re.search(r'\.(webp|jpg|png|vtt|srt|json)( \(.+\))?$', line, re.IGNORECASE):
-                            task['current_file_index'] += 1
-                            
-                    elif line.startswith("[Merger]") or line.startswith("[Metadata]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[ThumbnailsConvertor]"):
-                        task['progress'] = 100.0
-                        task['eta'] = "Processing media..."
-                        
-                    elif line.startswith("[download]"):
-                        perc_match = re.search(r'([0-9\.]+)%', line)
-                        if perc_match:
-                            raw_progress = float(perc_match.group(1))
-                            expected = task.get('expected_files', 1)
-                            current = task.get('current_file_index', 1)
-                            
-                            if current == 0:
-                                current = 1
-                                
-                            if current > expected:
-                                expected = current
-                                
-                            base_progress = (current - 1) * 100.0
-                            task['progress'] = round((base_progress + raw_progress) / expected, 1)
-                            
-                        size_match = re.search(r'of\s+~?\s*([0-9\.]+[a-zA-Z]+)', line)
-                        if size_match:
-                            if task.get('size') in ('Calculating...', 'Unknown size', 'Unknown'):
-                                task['size'] = size_match.group(1)
-                            
-                        eta_match = re.search(r'ETA\s+([0-9:]+)', line)
-                        if eta_match:
-                            task['eta'] = eta_match.group(1)
-                            
-            read_task = asyncio.create_task(read_output())
-            wait_task = asyncio.create_task(proc.wait())
-            
-            done, pending = await asyncio.wait(
-                [read_task, wait_task], 
-                return_when=asyncio.FIRST_COMPLETED
-            )
-            
-            if wait_task in done:
-                read_task.cancel()
-            else:
-                await wait_task
-            
-            if task.get('cancelled'):
-                task['status'] = 'cancelled'
-            elif proc.returncode == 0:
-                task['status'] = 'completed'
-                task['progress'] = 100.0
-                task['eta'] = "00:00"
-            else:
-                task['status'] = 'failed'
-                task['error'] = "Download failed or was interrupted."
+                    if shutting_down:
+                        break
+
+                    task['status'] = 'downloading'
+                    task['eta'] = "Resuming..."
+                    task.pop('error', None)
+                    await persist_state()
+                    continue
+                else:
+                    task['status'] = 'failed'
+                    task['error'] = last_error
+                    break
                 
         except Exception as e:
-            if not task.get('cancelled'):
+            if not task.get('cancelled') and not shutting_down:
                 task['status'] = 'failed'
                 task['error'] = str(e)
         finally:
             proc_to_wait = None
-            if state_lock:
-                async with state_lock:
+            if shutting_down:
+                if state_lock:
+                    async with state_lock:
+                        if active_process and active_process.returncode is None:
+                            try:
+                                active_process.terminate()
+                                proc_to_wait = active_process
+                            except Exception:
+                                pass
+                else:
+                    if active_process and active_process.returncode is None:
+                        try:
+                            active_process.terminate()
+                            proc_to_wait = active_process
+                        except Exception:
+                            pass
+                if proc_to_wait:
+                    try:
+                        await asyncio.wait_for(proc_to_wait.wait(), timeout=5.0)
+                    except Exception:
+                        pass
+                queue.task_done()
+            else:
+                if state_lock:
+                    async with state_lock:
+                        if active_process and active_process.returncode is None:
+                            try:
+                                active_process.terminate()
+                                proc_to_wait = active_process
+                            except Exception:
+                                pass
+                        task['completed_at'] = datetime.now().isoformat()
+                        history.insert(0, task)
+                        if len(history) > 50:
+                            history.pop()
+                        current_task = None
+                        active_process = None
+                        persist_state_unlocked()
+                else:
                     if active_process and active_process.returncode is None:
                         try:
                             active_process.terminate()
@@ -417,37 +651,113 @@ async def download_worker():
                         history.pop()
                     current_task = None
                     active_process = None
-            else:
-                if active_process and active_process.returncode is None:
+                    persist_state_unlocked()
+                
+                if proc_to_wait:
                     try:
-                        active_process.terminate()
-                        proc_to_wait = active_process
+                        await asyncio.wait_for(proc_to_wait.wait(), timeout=5.0)
                     except Exception:
                         pass
-                task['completed_at'] = datetime.now().isoformat()
-                history.insert(0, task)
-                if len(history) > 50:
-                    history.pop()
-                current_task = None
-                active_process = None
-            
-            if proc_to_wait:
-                try:
-                    await asyncio.wait_for(proc_to_wait.wait(), timeout=5.0)
-                except Exception:
-                    pass
-            queue.task_done()
+                queue.task_done()
 
 process_queue = download_worker
 
+async def restore_queue_state():
+    """Restore interrupted downloads, queued tasks, history, and pending playlists from disk."""
+    state = queue_state.load_queue_state()
+    restored_history = [t for t in state.get("history", []) if isinstance(t, dict)][:50]
+
+    tasks_to_resume: List[Dict[str, Any]] = []
+    saved_current = state.get("current")
+    if isinstance(saved_current, dict) and not saved_current.get("cancelled"):
+        saved_current["status"] = "queued"
+        saved_current["cancelled"] = False
+        saved_current["eta"] = "Resuming..."
+        saved_current.pop("error", None)
+        tasks_to_resume.append(saved_current)
+
+    for qt in state.get("queued", []):
+        if isinstance(qt, dict) and not qt.get("cancelled"):
+            qt["status"] = "queued"
+            qt["cancelled"] = False
+            qt.pop("error", None)
+            tasks_to_resume.append(qt)
+
+    seen_ids = set()
+    unique_tasks: List[Dict[str, Any]] = []
+    for t in tasks_to_resume:
+        tid = t.get("id")
+        if tid and tid in seen_ids:
+            continue
+        if tid:
+            seen_ids.add(tid)
+        if not t.get("id"):
+            t["id"] = secrets.token_hex(8)
+        unique_tasks.append(t)
+
+    saved_playlists = [
+        u for u in state.get("pending_playlists", [])
+        if isinstance(u, str) and is_valid_media_url(u)
+    ]
+
+    if state_lock:
+        async with state_lock:
+            history[:] = restored_history
+            queued_tasks[:] = unique_tasks
+            pending_playlists[:] = saved_playlists
+            persist_state_unlocked()
+    else:
+        history[:] = restored_history
+        queued_tasks[:] = unique_tasks
+        pending_playlists[:] = saved_playlists
+        persist_state_unlocked()
+
+    for t in unique_tasks:
+        await queue.put(t)
+        if not t.get("metadata_fetched", True):
+            asyncio.create_task(fetch_metadata(t))
+
+    for pl_url in saved_playlists:
+        asyncio.create_task(fetch_playlist(pl_url))
+
 @app.on_event("startup")
 async def startup_event():
-    global state_lock
+    global state_lock, shutting_down
+    shutting_down = False
     state_lock = asyncio.Lock()
     auth.auto_migrate_or_init()
+    await restore_queue_state()
     asyncio.create_task(update_yt_dlp())
     asyncio.create_task(download_worker())
     asyncio.create_task(auto_monitor_loop())
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    global shutting_down
+    shutting_down = True
+    proc_to_wait = None
+    if state_lock:
+        async with state_lock:
+            persist_state_unlocked()
+            if active_process and active_process.returncode is None:
+                try:
+                    active_process.terminate()
+                    proc_to_wait = active_process
+                except Exception:
+                    pass
+    else:
+        persist_state_unlocked()
+        if active_process and active_process.returncode is None:
+            try:
+                active_process.terminate()
+                proc_to_wait = active_process
+            except Exception:
+                pass
+    if proc_to_wait:
+        try:
+            await asyncio.wait_for(proc_to_wait.wait(), timeout=5.0)
+        except Exception:
+            pass
 
 # ---------------------------------------------------------------------------
 # Authentication Endpoints
@@ -1713,8 +2023,10 @@ async def add_download(request: DownloadRequest):
                 if state_lock:
                     async with state_lock:
                         queued_tasks.append(task)
+                        persist_state_unlocked()
                 else:
                     queued_tasks.append(task)
+                    persist_state_unlocked()
                 await queue.put(task)
                 queued_count += 1
         return {"message": f"Successfully queued {queued_count} videos", "count": queued_count}
@@ -1723,6 +2035,15 @@ async def add_download(request: DownloadRequest):
         raise HTTPException(status_code=400, detail="Invalid media URL. Must be from YouTube or TikTok.")
         
     if request.is_playlist:
+        if state_lock:
+            async with state_lock:
+                if request.url not in pending_playlists:
+                    pending_playlists.append(request.url)
+                persist_state_unlocked()
+        else:
+            if request.url not in pending_playlists:
+                pending_playlists.append(request.url)
+            persist_state_unlocked()
         asyncio.create_task(fetch_playlist(request.url))
         return {"message": "Parsing playlist in background...", "task_id": "playlist"}
         
@@ -1743,8 +2064,10 @@ async def add_download(request: DownloadRequest):
     if state_lock:
         async with state_lock:
             queued_tasks.append(task)
+            persist_state_unlocked()
     else:
         queued_tasks.append(task)
+        persist_state_unlocked()
         
     await queue.put(task)
     asyncio.create_task(fetch_metadata(task))
@@ -1778,10 +2101,12 @@ async def cancel_task(task_id: str):
                 t['status'] = 'cancelled'
                 queued_tasks.remove(t)
                 history.insert(0, t)
+                persist_state_unlocked()
                 return {"message": "Queued task cancelled"}
                 
         if current_task and current_task['id'] == task_id:
             current_task['cancelled'] = True
+            persist_state_unlocked()
             if active_process and active_process.returncode is None:
                 try:
                     active_process.terminate()
@@ -1815,8 +2140,10 @@ async def enqueue_media_item(url: str, title: Optional[str] = None):
     if state_lock:
         async with state_lock:
             queued_tasks.append(task)
+            persist_state_unlocked()
     else:
         queued_tasks.append(task)
+        persist_state_unlocked()
     await queue.put(task)
     if not title:
         asyncio.create_task(fetch_metadata(task))

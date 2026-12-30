@@ -956,6 +956,7 @@ button:disabled {
 
 .dot.queued { background: #eab308; }
 .dot.downloading { background: var(--accent); animation: pulse 1.5s infinite; }
+.dot.retrying { background: #f59e0b; animation: pulse 1.5s infinite; }
 .dot.completed { background: var(--success); }
 .dot.failed { background: var(--error); }
 .dot.cancelled { background: #64748b; }
